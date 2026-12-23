@@ -1,0 +1,41 @@
+# Python environments
+.venv/
+.venv*/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Secrets
+.env
+.env.*
+!.env.example
+!**/.env.example
+backend/.env
+
+# Databases
+*.sqlite3
+*.db
+
+# Frontend dependencies
+node_modules/
+frontend/node_modules/
+.next/
+out/
+build/
+dist/
+
+# Generated files
+backend/staticfiles/
+backend/media/
+*.log
+*.tsbuildinfo
+
+# IDE and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# LM Studio application
+/LM Studio/

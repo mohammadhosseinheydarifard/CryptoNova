@@ -1,0 +1,669 @@
+========================================================================
+  CryptoNova - راهنمای کامل دیپلوی و راه‌اندازی روی سیستم جدید
+  Docker + PostgreSQL + Redis + Django (Gunicorn) + Next.js
+========================================================================
+
+این فایل همه‌ی مراحل و کدهای لازم برای بالا آوردن پروژه روی یک سیستم
+دیگر (ویندوز یا سرور لینوکس) را از صفر تا صد توضیح می‌دهد.
+
+مشخصات کلی:
+  - سورس پروژه:        D:\my ai          (روی سرور: /opt/my-ai)
+  - پوشه فایل‌های داکر: D:\my-ai-docker  (روی سرور: /opt/my-ai-docker)
+  - آدرس سایت:         http://localhost:3000
+  - API از طریق پروکسی: http://localhost:3000/api/django/...
+  - سرویس‌ها:           frontend / backend / postgres / redis
+  - هیچ تغییری در کد پروژه لازم نیست؛ سورس فقط read-only مانت می‌شود.
+
+فهرست مطالب:
+  1) نصب Docker روی سیستم جدید
+  2) انتقال پروژه به سیستم جدید
+  3) ساخت پوشه داکر و 6 فایل لازم (کد کامل هر فایل)
+  4) اجرا و بالا آوردن استک
+  5) تست سلامت بعد از اجرا
+  6) کارهای روزمره، بکاپ، ریست و دستورات داخلی
+  7) دیپلوی روی سرور لینوکس (فایروال، آپدیت، nginx و HTTPS)
+  8) عیب‌یابی سریع
+  9) ساختار استک و نکات مهم
+
+
+========================================================================
+  1) نصب Docker روی سیستم جدید
+========================================================================
+
+--- 1-1) ویندوز ---
+Docker Desktop را نصب و اجرا کنید. برای اجرا از PowerShell:
+
+  Start-Process "C:\Users\<USER>\AppData\Local\Programs\DockerDesktop\Docker Desktop.exe"
+
+کمی صبر کنید تا موتور داکر آماده شود، سپس بررسی کنید:
+
+  docker info
+  docker --version
+  docker compose version
+
+--- 1-2) سرور Ubuntu 22.04 / 24.04 ---
+(با کاربر sudo یا root)
+
+  sudo apt update
+  sudo apt install -y ca-certificates curl gnupg
+  sudo install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+  sudo chmod a+r /etc/apt/keyrings/docker.gpg
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+  sudo apt update
+  sudo apt install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  sudo systemctl enable --now docker
+  sudo usermod -aG docker $USER      # یک بار logout/login کنید تا اعمال شود
+  docker --version
+  docker compose version
+
+
+========================================================================
+  2) انتقال پروژه به سیستم جدید
+========================================================================
+
+از سورس پروژه فقط این‌ها لازم است:
+  manage.py ، requirements.txt ، پوشه backend/ ، پوشه frontend/
+
+این‌ها لازم نیستند و نباید منتقل شوند (حجم زیاد و مخصوص سیستم قبلی‌اند):
+  frontend/node_modules ، frontend/.next ، .venv314 ، LM Studio
+
+--- 2-1) انتقال با rsync (پیشنهادی، از لینوکس/گیت‌بش) ---
+  rsync -av \
+    --exclude node_modules --exclude .next --exclude .venv314 --exclude "LM Studio" \
+    "D:/my ai/" user@SERVER_IP:/opt/my-ai/
+
+--- 2-2) انتقال با scp (ویندوز PowerShell) ---
+  scp -r "D:\my ai" user@SERVER_IP:/opt/my-ai
+  (اگر node_modules و .venv314 داخل پروژه هستند، قبل از کپی آن‌ها را موقتاً کنار بگذارید
+   یا از rsync/7zip استفاده کنید.)
+
+--- 2-3) روی سیستم مقصد ---
+کنار پوشه‌ی پروژه، یک پوشه‌ی جدا برای فایل‌های داکر بسازید:
+
+  ویندوز:  D:\my-ai-docker
+  لینوکس:  /opt/my-ai-docker
+
+  mkdir -p /opt/my-ai-docker        (لینوکس)
+  mkdir D:\my-ai-docker             (ویندوز)
+
+سپس 6 فایل بخش بعد را داخل همین پوشه‌ی داکر بسازید (نه داخل پروژه!).
+
+
+========================================================================
+  3) ساخت پوشه داکر و 6 فایل لازم (کد کامل هر فایل)
+========================================================================
+نکته: پوشه داکر باید کنار پروژه باشد؛ فایل‌های docker_settings.py و
+Dockerfile ها در آن قرار می‌گیرند و در زمان build داخل image کپی می‌شوند.
+
+
+------------------------------------------------------------------------
+  فایل 1 از 6:  docker_settings.py
+------------------------------------------------------------------------
+"""Docker-only Django settings.
+
+Loaded with DJANGO_SETTINGS_MODULE=docker_settings. It imports the project's
+own config.settings untouched and only swaps the database (SQLite ->
+PostgreSQL) and the cache/session backend (local memory -> Redis).
+"""
+
+import os
+
+from config.settings import *  # noqa: F401,F403
+
+
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": os.environ.get("POSTGRES_DB", "cryptonova"),
+        "USER": os.environ.get("POSTGRES_USER", "cryptonova"),
+        "PASSWORD": os.environ.get("POSTGRES_PASSWORD", ""),
+        "HOST": os.environ.get("POSTGRES_HOST", "postgres"),
+        "PORT": os.environ.get("POSTGRES_PORT", "5432"),
+        "CONN_MAX_AGE": 60,
+    }
+}
+
+REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
+
+CACHES = {
+    "default": {
+        "BACKEND": "django_redis.cache.RedisCache",
+        "LOCATION": REDIS_URL,
+        "OPTIONS": {
+            "CLIENT_CLASS": "django_redis.client.DefaultClient",
+        },
+    }
+}
+
+# Store sessions in PostgreSQL and serve reads from Redis.
+SESSION_ENGINE = "django.contrib.sessions.backends.cached_db"
+
+
+------------------------------------------------------------------------
+  فایل 2 از 6:  backend.Dockerfile
+------------------------------------------------------------------------
+FROM docker.arvancloud.ir/library/python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+RUN pip install --no-cache-dir \
+    "Django==5.2.3" \
+    "django-cors-headers==4.7.0" \
+    "djangorestframework==3.16.0" \
+    "django-environ==0.12.0" \
+    "requests==2.32.4" \
+    "Pillow>=13.0.0" \
+    "psycopg[binary]>=3.2" \
+    "django-redis>=5.4" \
+    "gunicorn>=23"
+
+COPY docker_settings.py /opt/docker/docker_settings.py
+
+ENV PYTHONPATH=/opt/docker:/app/backend \
+    DJANGO_SETTINGS_MODULE=docker_settings
+
+EXPOSE 8000
+
+CMD ["sh", "-c", "python manage.py migrate --noinput && exec gunicorn config.wsgi:application --chdir /app/backend --bind 0.0.0.0:8000 --workers 2 --timeout 60 --access-logfile - --error-logfile -"]
+
+
+------------------------------------------------------------------------
+  فایل 3 از 6:  frontend.Dockerfile
+------------------------------------------------------------------------
+FROM docker.arvancloud.ir/library/node:22-alpine
+
+ENV NEXT_TELEMETRY_DISABLED=1 \
+    NPM_CONFIG_UPDATE_NOTIFIER=false \
+    NPM_CONFIG_FUND=false \
+    NPM_CONFIG_AUDIT=false
+
+WORKDIR /app
+
+COPY --chmod=755 frontend-entrypoint.sh /usr/local/bin/frontend-entrypoint.sh
+
+EXPOSE 3000
+
+ENTRYPOINT ["/usr/local/bin/frontend-entrypoint.sh"]
+
+
+------------------------------------------------------------------------
+  فایل 4 از 6:  frontend-entrypoint.sh
+------------------------------------------------------------------------
+#!/bin/sh
+set -eu
+
+SRC=/src
+APP=/app
+
+# Copy the project's frontend source into the writable container volume so the
+# read-only project folder is never modified. Host node_modules/.next are
+# intentionally skipped; Linux dependencies live in the container volume.
+for item in app lib package.json package-lock.json next.config.ts next-env.d.ts tsconfig.json postcss.config.mjs eslint.config.mjs; do
+  if [ -e "$SRC/$item" ]; then
+    rm -rf "$APP/$item"
+    cp -a "$SRC/$item" "$APP/$item"
+  fi
+done
+
+if [ ! -x "$APP/node_modules/.bin/next" ]; then
+  npm ci --no-audit --no-fund
+fi
+
+exec npm run dev -- --hostname 0.0.0.0 --port 3000
+
+⚠️ هشدار مهم: این فایل باید خط‌پایان LF داشته باشد (نه CRLF ویندوزی)،
+وگرنه داخل کانتینر خطای "/bin/sh^M: bad interpreter" می‌دهد.
+اگر روی ویندوز ساختید، در Git Bash یا WSL این را اجرا کنید:
+
+  sed -i 's/\r$//' frontend-entrypoint.sh
+
+یا در PowerShell:
+
+  (Get-Content frontend-entrypoint.sh -Raw) -replace "`r`n","`n" | Set-Content -NoNewline frontend-entrypoint.sh
+
+
+------------------------------------------------------------------------
+  فایل 5 از 6:  docker-compose.yml
+------------------------------------------------------------------------
+name: my-ai
+
+services:
+  postgres:
+    image: docker.arvancloud.ir/library/postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-cryptonova}
+      POSTGRES_USER: ${POSTGRES_USER:-cryptonova}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+
+  redis:
+    image: docker.arvancloud.ir/library/redis:8-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend.Dockerfile
+    image: my-ai-backend:local
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DJANGO_SETTINGS_MODULE: docker_settings
+      PYTHONPATH: /opt/docker:/app/backend
+      PYTHONDONTWRITEBYTECODE: "1"
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY}
+      DJANGO_DEBUG: ${DJANGO_DEBUG:-True}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-127.0.0.1,localhost,backend}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      COINGECKO_API_KEY: ${COINGECKO_API_KEY:-}
+      POSTGRES_DB: ${POSTGRES_DB:-cryptonova}
+      POSTGRES_USER: ${POSTGRES_USER:-cryptonova}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      # Project is mounted read-only; nothing inside PROJECT_DIR is written to.
+      - type: bind
+        source: "${PROJECT_DIR}"
+        target: /app
+        read_only: true
+    # This service owns the shared network namespace for both backend and
+    # frontend, so port 3000 (Next.js) is published through it.
+    ports:
+      - "3000:3000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 15s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend.Dockerfile
+    image: my-ai-frontend:local
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    # The project's Next.js proxy hard-codes http://127.0.0.1:8000, so the
+    # frontend shares the backend's network namespace; 127.0.0.1:8000 then
+    # reaches Django without modifying any project file.
+    network_mode: "service:backend"
+    environment:
+      NEXT_TELEMETRY_DISABLED: "1"
+    volumes:
+      - type: bind
+        source: "${PROJECT_DIR}/frontend"
+        target: /src
+        read_only: true
+      - frontend_app:/app
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/api/assistant || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 60s
+
+volumes:
+  postgres_data:
+  redis_data:
+  frontend_app:
+
+
+------------------------------------------------------------------------
+  فایل 6 از 6:  .env   (کنار docker-compose.yml)
+------------------------------------------------------------------------
+# مسیر پروژه روی همین سیستم
+PROJECT_DIR=D:/my ai
+
+POSTGRES_DB=cryptonova
+POSTGRES_USER=cryptonova
+POSTGRES_PASSWORD=<رمز-تصادفی-قوی>
+DJANGO_SECRET_KEY=<کلید-تصادفی-قوی>
+DJANGO_DEBUG=True
+DJANGO_ALLOWED_HOSTS=127.0.0.1,localhost,backend
+FRONTEND_URL=http://localhost:3000
+COINGECKO_API_KEY=your-coingecko-api-key
+
+--- نکته: روی سرور لینوکس این سه خط را عوض کنید ---
+PROJECT_DIR=/opt/my-ai
+FRONTEND_URL=http://SERVER_IP:3000
+DJANGO_ALLOWED_HOSTS=SERVER_IP,localhost,127.0.0.1,backend
+
+(SERVER_IP = IP یا دامنه‌ی سرور؛ FRONTEND_URL باید دقیقاً همان آدرس مرورگر
+باشد با http/https و پورت، وگرنه درخواست‌های POST با خطای CSRF رد می‌شوند.)
+
+--- تولید رمز و کلید تصادفی ---
+لینوکس:
+  openssl rand -hex 24        # POSTGRES_PASSWORD
+  openssl rand -hex 36        # DJANGO_SECRET_KEY
+
+ویندوز PowerShell:
+  $b=New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); -join ($b | % { $_.ToString('x2') })
+  $b=New-Object byte[] 36; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); -join ($b | % { $_.ToString('x2') })
+
+--- نکته میرور image ها ---
+فایل‌ها برای ایران از میرور docker.arvancloud.ir استفاده می‌کنند.
+اگر روی سیستم جدید در دسترس نبود، یکی از این دو را اجرا کنید:
+
+  # جایگزین 1 (میرور دیگر ایران):
+  sed -i 's|docker.arvancloud.ir|registry.docker.ir|g' backend.Dockerfile frontend.Dockerfile docker-compose.yml
+
+  # جایگزین 2 (خارج از ایران / Docker Hub مستقیم):
+  sed -i 's|docker.arvancloud.ir/library/|docker.io/library/|g' backend.Dockerfile frontend.Dockerfile docker-compose.yml
+
+
+========================================================================
+  4) اجرا و بالا آوردن استک
+========================================================================
+  cd <پوشه داکر>            # ویندوز: cd /d D:\my-ai-docker   |  لینوکس: cd /opt/my-ai-docker
+  docker compose config -q  # اعتبارسنجی فایل compose
+  docker compose up -d --build
+  docker compose ps
+
+- بار اول حدود 1 تا 3 دقیقه طول می‌کشد (ساخت image ها + npm ci در استارت اول فرانت‌اند).
+- باید هر 4 سرویس Up (healthy) شوند: backend, frontend, postgres, redis.
+- سایت: http://localhost:3000   (روی سرور: http://SERVER_IP:3000)
+- باز کردن در مرورگر ویندوز:  start http://localhost:3000
+- اگر فرانت‌اند هنوز در حال نصب بود، لاگش را ببینید:
+  docker compose logs -f frontend
+
+
+========================================================================
+  5) تست سلامت بعد از اجرا
+========================================================================
+از داخل پوشه داکر (ویندوز؛ روی لینوکس curl.exe را curl بنویسید):
+
+  docker compose exec redis redis-cli ping
+  docker compose exec postgres pg_isready -U cryptonova -d cryptonova
+  docker compose exec postgres psql -U cryptonova -d cryptonova -c "\dt"
+  curl.exe -s -o NUL -w "%{http_code}" http://localhost:3000/
+  curl.exe -s http://localhost:3000/api/django/market/status/
+  curl.exe -s "http://localhost:3000/api/django/market/coins/"
+
+خروجی‌های درست:
+  - ping redis  =>  PONG
+  - pg_isready  =>  accepting connections
+  - \dt          =>  14 جدول (auth_*, django_*, wallet_*, trading_*)
+  - صفحه اصلی   =>  کد 200
+  - market/status => JSON با "success": true و "api_key_configured": true
+  - market/coins  => JSON با "success": true و 200 ارز
+
+تست سریع بک‌اند از داخل کانتینر:
+
+  docker compose exec backend python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/api/', timeout=5).read().decode())"
+
+
+========================================================================
+  6) کارهای روزمره، بکاپ، ریست و دستورات داخلی
+========================================================================
+همه دستورات از پوشه داکر اجرا می‌شوند:
+
+--- وضعیت و لاگ‌ها ---
+  docker compose ps
+  docker compose top
+  docker compose stats
+  docker compose logs -f                   # همه
+  docker compose logs -f backend           # Django/Gunicorn
+  docker compose logs -f frontend          # Next.js
+  docker compose logs -f postgres
+  docker compose logs -f redis
+  docker compose logs --tail 100 backend
+
+--- توقف / اجرا / ری‌استارت ---
+  docker compose stop                      # توقف موقت (داده‌ها می‌ماند)
+  docker compose start
+  docker compose restart
+  docker compose restart backend frontend
+  docker compose down                      # حذف کانتینرها (volume ها می‌ماند)
+  docker compose up -d                     # اجرای مجدد
+
+--- بعد از تغییر کد یا وابستگی‌ها ---
+  docker compose restart backend frontend  # تغییرات کد
+  docker compose up -d --build --force-recreate   # تغییر requirements.txt / package.json یا Dockerfile ها
+
+--- ریست کامل (هشدار: دیتابیس و Redis و node_modules پاک می‌شود) ---
+  docker compose down -v
+  docker compose up -d --build
+
+--- دستورات Django ---
+  docker compose exec backend python manage.py migrate
+  docker compose exec backend python manage.py showmigrations
+  docker compose exec backend python manage.py createsuperuser
+  docker compose exec backend python manage.py shell
+  docker compose exec backend python manage.py check
+  docker compose exec backend sh
+
+--- دستورات PostgreSQL ---
+  docker compose exec postgres psql -U cryptonova -d cryptonova
+    \dt                              (لیست جدول‌ها)
+    \d wallet_wallet                 (ساختار جدول)
+    SELECT id, username, email FROM auth_user;
+    \q
+  docker compose exec postgres psql -U cryptonova -d cryptonova -c "\dt"
+  docker compose exec postgres psql -U cryptonova -d cryptonova -Atc "select count(*) from auth_user;"
+  docker compose logs -f postgres
+  docker compose restart postgres
+
+بکاپ دیتابیس:
+  docker compose exec -T postgres pg_dump -U cryptonova -d cryptonova > backup.sql
+بازیابی بکاپ:
+  docker compose exec -T postgres psql -U cryptonova -d cryptonova < backup.sql
+
+--- دستورات Redis ---
+  docker compose exec redis redis-cli ping
+  docker compose exec redis redis-cli DBSIZE
+  docker compose exec redis redis-cli KEYS "*"
+  docker compose exec redis redis-cli --scan
+  docker compose exec redis redis-cli TTL ":1:cryptonova_market_200"
+  docker compose exec redis redis-cli MONITOR          (با Ctrl+C خروج)
+  docker compose exec redis redis-cli FLUSHDB          (پاک کردن کش فعلی)
+  docker compose exec redis redis-cli FLUSHALL         (پاک کردن همه DB ها - هشدار)
+  docker compose exec redis redis-cli
+  docker compose logs -f redis
+  docker compose restart redis
+
+--- فرانت‌اند ---
+  docker compose logs -f frontend
+  docker compose restart frontend
+  docker compose exec frontend sh
+  docker compose exec frontend node -v
+  docker compose exec frontend npm -v
+
+--- پاکسازی داکر (اختیاری) ---
+  docker system df
+  docker system prune -f
+  docker image prune -a -f
+
+
+========================================================================
+  7) دیپلوی روی سرور لینوکس (فایروال، آپدیت، nginx و HTTPS)
+========================================================================
+
+--- 7-1) دسترسی مستقیم با IP و پورت 3000 ---
+  sudo ufw allow OpenSSH
+  sudo ufw allow 3000/tcp
+  sudo ufw enable
+  sudo ufw status
+سپس:  http://SERVER_IP:3000
+(در .env باید FRONTEND_URL=http://SERVER_IP:3000 باشد.)
+
+--- 7-2) آپدیت نسخه روی سرور ---
+بعد از کپی کد جدید به /opt/my-ai:
+
+  cd /opt/my-ai-docker
+  docker compose up -d --build --force-recreate backend frontend
+  docker compose ps
+  docker compose logs --tail 50 backend frontend
+
+--- 7-3) اختیاری: دامنه + nginx + HTTPS ---
+  sudo apt install -y nginx
+
+  sudo tee /etc/nginx/sites-available/cryptonova > /dev/null <<'EOF'
+  server {
+      listen 80;
+      server_name your-domain.com;
+
+      location / {
+          proxy_pass http://127.0.0.1:3000;
+          proxy_http_version 1.1;
+          proxy_set_header Host $host;
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto $scheme;
+          proxy_set_header Upgrade $http_upgrade;
+          proxy_set_header Connection "upgrade";
+      }
+  }
+  EOF
+
+  sudo ln -s /etc/nginx/sites-available/cryptonova /etc/nginx/sites-enabled/
+  sudo rm -f /etc/nginx/sites-enabled/default
+  sudo nginx -t
+  sudo systemctl reload nginx
+
+گرفتن SSL با certbot:
+  sudo apt install -y certbot python3-certbot-nginx
+  sudo certbot --nginx -d your-domain.com
+
+بعد در .env این‌ها را عوض کنید:
+  DJANGO_DEBUG=False
+  DJANGO_ALLOWED_HOSTS=your-domain.com,www.your-domain.com,localhost,127.0.0.1,backend
+  FRONTEND_URL=https://your-domain.com
+
+و اعمال کنید:
+  cd /opt/my-ai-docker
+  docker compose up -d --force-recreate backend frontend
+
+فایروال برای nginx:
+  sudo ufw allow OpenSSH
+  sudo ufw allow 80/tcp
+  sudo ufw allow 443/tcp
+  sudo ufw enable
+
+⚠️ نکته DEBUG و HTTPS:
+در settings.py وقتی DJANGO_DEBUG=False شود، کوکی‌های SESSION و CSRF با
+Secure=True تنظیم می‌شوند و فقط روی HTTPS کار می‌کنند. پس روی HTTP ساده
+DJANGO_DEBUG=True بگذارید و فقط بعد از راه‌اندازی HTTPS آن را False کنید.
+
+--- 7-4) بکاپ خودکار روزانه با cron (اختیاری) ---
+  sudo mkdir -p /root/backups
+  crontab -e
+  # این خط را اضافه کنید (هر روز ساعت 3 بامداد):
+  0 3 * * * cd /opt/my-ai-docker && docker compose exec -T postgres pg_dump -U cryptonova -d cryptonova | gzip > /root/backups/cryptonova-$(date +\%F).sql.gz
+
+بازیابی:
+  gunzip -c /root/backups/cryptonova-YYYY-MM-DD.sql.gz | docker compose exec -T postgres psql -U cryptonova -d cryptonova
+
+
+========================================================================
+  8) عیب‌یابی سریع
+========================================================================
+- خطای "failed to connect to the docker API":
+  Docker Desktop/سرویس داکر روشن نیست؛ بخش 1 را اجرا کنید.
+
+- خطای "403 Forbidden" یا "failed to resolve reference docker.io/...":
+  Docker Hub فیلتر است؛ از میرور استفاده کنید (بخش نکته میرور در مرحله 3).
+
+- خطای "port is already allocated" برای 8000 یا 6379:
+  این استک فقط پورت 3000 را روی هاست باز می‌کند؛ 8000 و 6379 لازم نیستند.
+  اگر پورت 3000 اشغال بود، در docker-compose.yml مقدار "3000:3000" را
+  مثلاً به "3001:3000" تغییر دهید (و FRONTEND_URL را هم اصلاح کنید).
+
+- سایت باز نمی‌شود ولی کانتینترها بالاند:
+  بار اول npm ci داخل کانتینر حدود 1 دقیقه طول می‌کشد:
+  docker compose logs -f frontend
+
+- پاسخ 502 یا خطای "Could not connect to Django backend" از پروکسی:
+  بک‌اند هنوز آماده نیست یا خطا دارد:
+  docker compose ps
+  docker compose logs --tail 100 backend
+
+- خطای CSRF در ورود/ثبت‌نام/معامله:
+  FRONTEND_URL در .env باید دقیقاً Origin مرورگر باشد، سپس:
+  docker compose up -d --force-recreate backend
+
+- "bad interpreter: /bin/sh^M":
+  فایل frontend-entrypoint.sh خط‌پایان CRLF دارد؛ آن را به LF تبدیل کنید (مرحله 3، فایل 4).
+
+- تغییر سورس فرانت‌اند اعمال نمی‌شود:
+  docker compose restart frontend
+  (کپی سورس داخل volume فقط در زمان استارت انجام می‌شود)
+
+- تغییر POSTGRES_PASSWORD در .env اعمال نمی‌شود:
+  این متغیر فقط بار اول (وقتی volume خالی است) اعمال می‌شود؛ یا
+  docker compose down -v بزنید یا داخل psql:
+  ALTER USER cryptonova WITH PASSWORD 'new-password';
+
+- بررسی پورت‌های اشغال‌شده:
+  ویندوز:  netstat -ano | findstr :3000
+  لینوکس:  sudo ss -tulpn | grep 3000
+
+- اگر پکیج‌های داخلی کانتینر خراب شد (فقط فرانت):
+  docker compose rm -sf frontend
+  docker volume rm my-ai_frontend_app
+  docker compose up -d frontend
+
+
+========================================================================
+  9) ساختار استک و نکات مهم
+========================================================================
+جدول سرویس‌ها:
+  postgres -> docker.arvancloud.ir/library/postgres:17-alpine
+              volume: my-ai_postgres_data (داده‌های دیتابیس)
+  redis    -> docker.arvancloud.ir/library/redis:8-alpine، appendonly yes
+              volume: my-ai_redis_data (کش و session)
+  backend  -> image: my-ai-backend:local
+              سورس read-only: ${PROJECT_DIR} -> /app
+              migrate خودکار + Gunicorn با 2 worker روی 0.0.0.0:8000
+  frontend -> image: my-ai-frontend:local
+              سورس read-only: ${PROJECT_DIR}/frontend -> /src
+              volume: my-ai_frontend_app (node_modules + .next + کپی سورس)
+              network_mode: service:backend (شبکه مشترک با بک‌اند)
+
+چرایی نکات فنی:
+- پروکسی Next.js در کد پروژه روی http://127.0.0.1:8000 ثابت است؛ برای اینکه
+  بدون تغییر کد کار کند، کانتینر frontend شبکه‌ی backend را به اشتراک می‌گذارد.
+  پورت 3000 هم از طریق سرویس backend روی هاست منتشر می‌شود.
+- Postgres و Redis روی هاست پورت باز نمی‌کنند و فقط از داخل شبکه داکر
+  (نام‌های postgres و redis) در دسترس‌اند.
+- سورس پروژه به‌صورت read-only مانت شده؛ پس هیچ فایلی از پروژه حین اجرا
+  تغییر نمی‌کند. دیتابیس SQLite قبلی (backend\db.sqlite3) هم دست‌نخورده است؛
+  PostgreSQL از صفر با migrate ساخته می‌شود.
+- فایل backend/.env لازم نیست؛ همه تنظیمات از طریق environment در
+  docker-compose.yml و فایل .env پوشه داکر پاس داده می‌شوند.
+- image ها از میرور docker.arvancloud.ir هستند؛ در صورت نیاز با دستور sed
+  بخش مرحله 3 به registry.docker.ir یا docker.io/library تغییر دهید.
+
+========================================================================
+  پایان راهنما
+========================================================================
